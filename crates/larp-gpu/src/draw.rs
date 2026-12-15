@@ -2505,6 +2505,8 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
             return Some(gpu);
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
+        // CPU bytes may be stale when the GPU owns this range.
+        return None;
     }
     let (gpu, to) = list.scratch(len)?;
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
@@ -2554,16 +2556,29 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// Binds host address `gpu` as the root SRV at `param`, or with none the
-/// buffer of zeros (`crate::shadow::zeros`): what a null view reads. False
-/// if there is nothing to bind.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
-    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+/// Unset views read zeros. A failed allocation or an invalid GPU address
+/// must stop the command before it can reuse a previous root argument.
+#[inline]
+fn read_address(kind: Arg, gpu: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    let gpu = gpu.or_else(zeros)?;
+    (gpu != 0 && (kind == Arg::Srv || (kind == Arg::Cbv && gpu % 256 == 0))).then_some(gpu)
+}
+
+#[inline]
+fn root_read_at(
+    sent: &mut Sent,
+    list: &HostList,
+    gpu: Option<u64>,
+    param: u32,
+    compute: bool,
+    kind: Arg,
+) -> bool {
+    let Some(gpu) = read_address(kind, gpu, crate::shadow::zeros) else {
         return false;
     };
-    // SAFETY: an open list; the address is in a buffer the list holds, or
-    // in the buffer of zeros, which lives as long as the process.
-    unsafe { sent.set(list, compute, param, Arg::Srv, gpu) };
+    // SAFETY: the open list holds the view, or it reads from the process-wide
+    // 64 KiB zero buffer. Constant buffer addresses are 256-byte aligned.
+    unsafe { sent.set(list, compute, param, kind, gpu) };
     true
 }
 
@@ -4153,33 +4168,24 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == larp_shader::emit::SLOT_STRIDES {
-                        // Ours, not the title's: the shader picks buffers
-                        // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
-                            // SAFETY: an open list; the table lives as long
-                            // as the heap the list holds.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
-                        }
-                        continue;
-                    }
-                    if srv && slot == larp_shader::emit::SLOT_SHIFTS {
-                        // Ours, not the title's: the bytes each raw buffer
-                        // view of the bound view heap begins before the
-                        // title's view, which the shader adds to its offsets.
-                        match self.view_shifts(list) {
-                            // SAFETY: an open list; the list holds the table.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
-                        }
+                    if srv
+                        && matches!(slot, larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS)
+                    {
+                        let Some(gpu) = self.heap_metadata(list, slot) else {
+                            once!(slot, "draw: dropped, required view heap metadata unavailable");
+                            return false;
+                        };
+                        // SAFETY: an open list. The metadata lookup holds the
+                        // selected heap's buffer through list release.
+                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
                         continue;
                     }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        let kind = if srv { Arg::Srv } else { Arg::Cbv };
+                        if !root_read_at(&mut self.sent, list, None, param, compute, kind) {
                             return false;
                         }
                         continue;
@@ -4189,7 +4195,7 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_read_at(&mut self.sent, list, gpu, param, compute, Arg::Srv) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -4204,10 +4210,14 @@ impl State {
                         .map(|(_, gpu)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                        continue;
+                        // root_view already handles intentional nulls. A failed
+                        // lookup or upload must not reuse the last draw's CBV.
+                        once!(slot, "draw: dropped, root constant buffer unavailable");
+                        return false;
                     };
-                    // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    if !root_read_at(&mut self.sent, list, Some(gpu), param, compute, Arg::Cbv) {
+                        return false;
+                    }
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -4347,7 +4357,7 @@ impl State {
     }
 
     /// The host address a root SRV at `address` is bound at
-    /// ([`root_srv_at`]): of its bytes in a block the list handed out
+    /// ([`root_read_at`]): of its bytes in a block the list handed out
     /// (`UploadBlock`: the block's bytes in this host list's upload memory,
     /// no copy of title memory, nothing to bring up to date), or in the
     /// title buffer's host copy, brought up to date and held by the list
@@ -4403,6 +4413,18 @@ impl State {
                 None
             }
         }
+    }
+
+    /// Metadata is indexed by the shader. A generic zero buffer cannot
+    /// replace an unavailable stride or shift table of arbitrary length.
+    #[inline]
+    fn heap_metadata(&mut self, list: &HostList, slot: u8) -> Option<u64> {
+        match slot {
+            larp_shader::emit::SLOT_STRIDES => self.heap_buffers(list),
+            larp_shader::emit::SLOT_SHIFTS => self.view_shifts(list),
+            _ => None,
+        }
+        .filter(|&gpu| gpu != 0)
     }
 
     /// For a shader that reads buffers through descriptors from tables or
@@ -8779,6 +8801,181 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_reads_require_live_backing() {
+        for kind in [Arg::Srv, Arg::Cbv] {
+            assert_eq!(
+                read_address(kind, Some(0x40000), || panic!()),
+                Some(0x40000)
+            );
+            assert_eq!(read_address(kind, None, || Some(0x80000)), Some(0x80000));
+            assert_eq!(read_address(kind, None, || None), None);
+            assert_eq!(read_address(kind, None, || Some(0)), None);
+            assert_eq!(read_address(kind, Some(0), || panic!()), None);
+        }
+        assert_eq!(read_address(Arg::Cbv, Some(0x40010), || panic!()), None);
+        assert_eq!(
+            read_address(Arg::Srv, Some(0x40010), || panic!()),
+            Some(0x40010)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "isolated hardware test"]
+    fn required_buffer_metadata_follows_the_bound_heap() {
+        use larp_shader::emit::{SLOT_SHIFTS, SLOT_STRIDES};
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let mut state = Box::<State>::default();
+        for slot in [SLOT_STRIDES, SLOT_SHIFTS] {
+            assert!(state.heap_metadata(&list, slot).is_none());
+        }
+        let heap = crate::descriptor::test_view_heap();
+        state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
+        let table = heap.host().unwrap();
+        for (slot, expected) in [
+            (SLOT_STRIDES, table.strides_gpu()),
+            (SLOT_SHIFTS, table.shifts_gpu()),
+        ] {
+            let actual = state.heap_metadata(&list, slot).unwrap();
+            assert_ne!(actual, 0);
+            assert_eq!(Some(actual), expected);
+        }
+        assert!(list.kept_for_test(table.strides_buffer().unwrap()));
+        assert!(list.kept_for_test(table.shifts_buffer().unwrap()));
+        state.set_heaps(&[]);
+        for slot in [SLOT_STRIDES, SLOT_SHIFTS] {
+            assert!(state.heap_metadata(&list, slot).is_none());
+        }
+        list.close();
+        list.release();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "isolated hardware test"]
+    fn missing_root_cbv_reads_zero_between_two_live_bindings() {
+        use crate::host::{
+            compile, host, root_param_constants, root_param_descriptor, root_signature_from_params,
+            transition,
+        };
+        use crate::hostmem::Pool;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::s;
+        let host = host().unwrap();
+        let list = host.new_list().unwrap();
+        let mut state = Box::<State>::default();
+        let params = [
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            root_param_constants(1, 1),
+        ];
+        let root = root_signature_from_params(&host.device, &params).unwrap();
+        let code = compile(
+            r"
+                cbuffer Source : register(b0) { uint value; };
+                cbuffer Index : register(b1) { uint idx; };
+                RWByteAddressBuffer dest : register(u0);
+                [numthreads(1,1,1)]
+                void main() { dest.Store(4 * idx, value); }
+            ",
+            s!("main"),
+            s!("cs_5_1"),
+        )
+        .unwrap();
+        let (source, ptr) = host.shared_buffer(Pool::Copies, 65536).unwrap();
+        let output = host.uav_buffer(Pool::Copies, 4096).unwrap();
+        let back = host.read_back_buffer(Pool::Copies, 4096).unwrap();
+        let zeros = crate::shadow::zeros().unwrap();
+        assert_eq!(root_view(&list, &mut state.memo, 0, 0), Some(zeros));
+        // SAFETY: root descriptors, pipeline, and buffers stay live through the fence.
+        unsafe {
+            let sentinel = 0x12345678u32;
+            ptr.cast::<u32>().write(sentinel);
+            let address = source.GetGPUVirtualAddress();
+            assert_ne!(address, zeros);
+            let ps: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            let commands = &list.list;
+            commands.SetGraphicsRootSignature(&root);
+            commands.SetComputeRootSignature(&root);
+            commands.SetPipelineState(&ps);
+            commands.ResourceBarrier(&[transition(
+                &output,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            commands.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            // Check both root caches and read back the three compute dispatches.
+            for compute in [false, true] {
+                for (i, gpu) in [Some(address), None, Some(address)].into_iter().enumerate() {
+                    assert!(root_read_at(
+                        &mut state.sent,
+                        &list,
+                        gpu,
+                        0,
+                        compute,
+                        Arg::Cbv
+                    ));
+                    let sent = state.sent.at(compute, 0);
+                    assert_eq!(sent.kind, Arg::Cbv as u8);
+                    assert_eq!(sent.value, gpu.unwrap_or(zeros));
+                    if compute {
+                        commands.SetComputeRoot32BitConstant(2, i as u32, 0);
+                        commands.Dispatch(1, 1, 1);
+                    }
+                }
+                assert!(!root_read_at(
+                    &mut state.sent,
+                    &list,
+                    Some(0),
+                    0,
+                    compute,
+                    Arg::Cbv
+                ));
+                assert!(!root_read_at(
+                    &mut state.sent,
+                    &list,
+                    Some(address + 4),
+                    0,
+                    compute,
+                    Arg::Cbv
+                ));
+            }
+            commands.ResourceBarrier(&[transition(
+                &output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            commands.CopyBufferRegion(&back, 0, &output, 0, 12);
+            list.close();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.run_own(commands, &fence, 1).unwrap();
+            let now = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(now.elapsed().as_secs() < 5);
+                std::thread::yield_now();
+            }
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let got = mapped.cast::<[u32; 3]>().read_unaligned();
+            back.Unmap(0, None);
+            println!("GPU readback for valid, missing, valid CBVs: {got:x?}");
+            assert_eq!(got, [sentinel, 0, sentinel]);
+            list.release();
+        }
+    }
 
     #[test]
     fn persistent_snapshot_keeps_whole_records_and_out_of_layout_halves_across_rewrites() {
