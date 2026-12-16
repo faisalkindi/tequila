@@ -26,10 +26,12 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod cullfirst;
+mod culltrace;
 pub mod nvprofile;
 mod pix;
 mod made;
 mod heaps;
+mod refill;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
@@ -125,6 +127,7 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+pub mod texture_policy;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -133,6 +136,8 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
+#[cfg(feature = "diagnostics")]
+pub use stall::ticks;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
@@ -143,9 +148,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, ask_display_mode, display_mode_status, on_background_thread, on_every_report,
-    on_failure, on_frame_thread, set_frame_threads,
-    on_report, on_window_input, window_input,
+    alt_enter, ask_display_mode, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
+    on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
+    require_gameplay_device, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
@@ -220,4 +225,10 @@ fn enabled_by_default(name: &str) -> bool {
         let value = value.trim();
         value == "0" || value.eq_ignore_ascii_case("off")
     })
+}
+
+/// A default-on runtime optimization: on unless `name` is `0`, `off`, `false`
+/// or `no`. Callers cache it at their call site.
+pub(crate) fn optimization(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }

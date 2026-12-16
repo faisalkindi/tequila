@@ -59,6 +59,8 @@ import type {
   LiveTelemetry,
   LogFilter,
   LogLine,
+  ModList,
+  ModRow,
   Package,
   PathCheckState,
   Paths,
@@ -77,6 +79,9 @@ import type {
   UpdateInfo,
   UpdateProgress,
   Values,
+  VodkaImportOptions,
+  VodkaImportReport,
+  VodkaProfilePreview,
 } from './types'
 import './theme.css'
 import './style.css'
@@ -88,6 +93,7 @@ const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: 'Setup', label: 'PC Setup', icon: icons.setup },
   { id: 'Settings', label: 'Settings', icon: icons.settings },
   { id: 'Runtimes', label: 'Runtimes', icon: icons.runtimes },
+  { id: 'Mods', label: 'Mods', icon: icons.mods },
   { id: 'Console', label: 'Console', icon: icons.console },
 ]
 
@@ -144,6 +150,12 @@ let updateDismissed = false
 let packages: Package[] = []
 let runtimesChecked = false
 let runtimeRequest = 0
+let modList: ModList | undefined
+let modsError: string | undefined
+let modsBusy = false
+let modsRequest = 0
+/** A picked file that would replace an installed mod, waiting for confirmation. */
+let modReplace: string | undefined
 let settingsRequest = 0
 let configQueue: Promise<void> = Promise.resolve()
 let settingsQueue: Promise<void> = Promise.resolve()
@@ -363,8 +375,8 @@ function setNotice(text?: unknown, error = false, actions?: NoticeAction[]): voi
 
 function refineFailureNotice(raw: string): { text: string; actions: NoticeAction[] } {
   const isPagefileOom = /os error 1455|virtual memory \/ pagefile|paging file is too small/i.test(raw)
-  const isGpuReset = /0x887a000[567]|gpu driver reset|device removed/i.test(raw)
-  const isVramOrOom = !isPagefileOom && /0xc0000409|out of vram/i.test(raw)
+  const isGpuReset = /0x887a000[567]|gpu driver reset|device removed|dxgi_error_device_/i.test(raw)
+  const isVramOrOom = !isPagefileOom && /out of vram/i.test(raw)
   const missingFixes = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
   const warnings = setupChecks.filter(c => (c.status === 'bad' || c.status === 'warn') && !c.fix)
 
@@ -396,17 +408,18 @@ function refineFailureNotice(raw: string): { text: string; actions: NoticeAction
     }
   }
 
-  if (isGpuReset || isVramOrOom) {
-    const code = /0x887a0006/i.test(raw)
-      ? '0x887A0006'
-      : /0x887a0007/i.test(raw)
-        ? '0x887A0007'
-        : isVramOrOom
-          ? '0xC0000409'
-          : '0x887A0005'
-    const prefix = isVramOrOom
-      ? `Out of VRAM / memory (${code})`
-      : `GPU Driver Reset / Device Removed (${code})`
+  if (isGpuReset || /0xc0000409/i.test(raw)) {
+    // Never infer a removal HRESULT, or replace a panic with memory advice.
+    return {
+      text: raw,
+      actions: [
+        { label: 'Open Logs Folder', action: 'open-logs', primary: true },
+        { label: 'Open Graphics Settings', action: 'notice-open-graphics' },
+      ],
+    }
+  }
+  if (isVramOrOom) {
+    const prefix = 'Out of video memory'
 
     if (missingFixes.length > 0) {
       const names = missingFixes.map(c => c.title).join(', ')
@@ -583,7 +596,21 @@ function scheduleColorSave(): void {
  * Live Process Log Parsing (FPS & Shader Prep Counters)
  * ============================================================================ */
 
+// Only show paths observed in the current game session. A queue can be
+// available while the title submits no work to it.
+const runtime = { workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false }
+function observeRuntime(text: string): void {
+  const workers = text.match(/Tequila runtime workers=([5-8])\b/)
+  if (workers) runtime.workers = Number(workers[1])
+  if (text.includes('Tequila runtime async_work=disabled')) runtime.async = 'off'
+  if (text.includes('Tequila runtime async_work=observed')) runtime.async = 'active'
+  if (text.includes('title queue calls run in order on larp-submit-ahead')) runtime.ahead = true
+  if (/LARP_REBAR_FAST_PATH:.*cpu_detile=true/.test(text)) runtime.cpuDetile = true
+  if (/LARP_(HEAP|OBJECT)_DIRECT=1.*?\b(?!0+(?:\.0+)? %)[0-9.]+ % in place/.test(text)) runtime.direct = true
+}
+
 function resetLiveMetrics(kind: ProcessKind): void {
+  Object.assign(runtime, { workers: 0, async: 'waiting', direct: false, ahead: false, cpuDetile: false })
   telemetry = { startedAt: Date.now(), fps: null, frameMs: null }
   if (kind === 'shaders') {
     shaderStats = { translated: null, total: null, cached: null, pipelines: null }
@@ -594,6 +621,7 @@ function resetLiveMetrics(kind: ProcessKind): void {
 function ingestLogMetrics(line: LogLine): void {
   const text = line.text
   if (process?.active && process.kind === 'play') {
+    observeRuntime(text)
     const fpsMatch = text.match(/\b(\d+(?:\.\d+)?)\s*fps(?:,\s*(\d+(?:\.\d+)?)\s*ms\/frame)?/i)
     if (fpsMatch) {
       const fps = Number.parseFloat(fpsMatch[1])
@@ -677,6 +705,8 @@ function getTopbarSubtitle(): string {
         ? `${verified} / ${packages.length} verified · SHA-256`
         : 'Signed runtimes & MFG-Unlocker'
     }
+    case 'Mods':
+      return 'Add, order and switch off the mods loaded with the game.'
     case 'Console':
       return `${logLines.length.toLocaleString()} lines captured`
   }
@@ -962,6 +992,17 @@ function updateHeroLiveReadout(): void {
   box.hidden = !show
   if (!show) return
 
+  const effective = el('telemetry-runtime')
+  if (effective) {
+    const asyncState = runtime.workers > 5 ? 'off (worker limit)' : runtime.async
+    effective.textContent = [
+      'Workers ' + (runtime.workers || '…'),
+      'Game async ' + asyncState,
+      'ReBAR writes ' + (runtime.direct ? 'active' : 'not observed'),
+      ...(runtime.ahead ? ['Submit ahead active'] : []),
+      ...(runtime.cpuDetile ? ['CPU detiling requested'] : []),
+    ].join(' · ')
+  }
   const elapsedEl = el('telemetry-elapsed')
   const fpsEl = el('telemetry-fps')
   const msEl = el('telemetry-ms')
@@ -1289,6 +1330,7 @@ function renderPlay(): string {
           <span class="live-stat-label">Session</span>
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
+        <div class="live-runtime" id="telemetry-runtime"></div>
       </section>
         <div class="shader-drawer" id="shader-drawer" aria-label="Shader preparation" hidden>
           <div class="shader-drawer-top">
@@ -1413,6 +1455,9 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
 
   let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
   let extraAction = ''
+  if (field.key === 'asyncCompute' && config.launch.asyncCompute && config.launch.subrenderWorkers > 5) {
+    desc = 'Inactive with the selected worker count. Select Auto or 5 in Subrender Workers to enable game async compute.'
+  }
 
   if (field.key === 'useMfgUnlocker' && !dim.disabled) {
     const stack = dlssFgStackState()
@@ -1467,7 +1512,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
-          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${(val == null ? v === '' : String(val) === v) ? ' selected' : ''}>${esc(l)}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
@@ -2215,6 +2260,17 @@ function drawSettingsTabContent(): void {
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
             </div>
           </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Migrate from VODKA</span>
+              </div>
+              <p class="setting-desc">Copy saves, <code>settings.ini</code>, <code>bindings.ini</code>, and game paths/options from an existing VODKA profile (copy-only, automatic backup, keeps <code>tequila.exe</code> &amp; Vice Album theme).</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm primary" data-action="open-vodka-migrate">${icons.download}<span>Import from VODKA</span></button>
+            </div>
+          </div>
         </div>
       </div>`
     updateChrome()
@@ -2804,6 +2860,169 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
 }
 
 /* ============================================================================
+ * Mods
+ * ============================================================================ */
+
+function renderModRow(mod: ModRow, enabledCount: number, locked: boolean): string {
+  const name = esc(mod.name)
+  const lock = locked ? 'disabled' : ''
+  const position = mod.position ?? 0
+  const detail = mod.enabled ? `Loads ${position} of ${enabledCount}` : 'Disabled · not loaded'
+  const order = mod.enabled
+    ? `<button type="button" class="btn sm icon-only ghost" data-mod-move="${name}" data-mod-position="${position - 1}"
+         title="Load earlier" aria-label="Load ${name} earlier" ${locked || position <= 1 ? 'disabled' : ''}>${icons.chevronUp}</button>
+       <button type="button" class="btn sm icon-only ghost" data-mod-move="${name}" data-mod-position="${position + 1}"
+         title="Load later" aria-label="Load ${name} later" ${locked || position >= enabledCount ? 'disabled' : ''}>${icons.chevron}</button>`
+    : ''
+
+  return `
+    <article class="runtime-row">
+      <div class="runtime-info">
+        <div class="runtime-title-line">
+          <span class="dot ${mod.enabled ? 'ok' : 'hollow'}"></span>
+          <h2 class="runtime-title" title="${esc(mod.path)}">${name}</h2>
+          <span class="runtime-folder-tag">${esc(mod.kind.toUpperCase())}</span>
+        </div>
+        <p class="runtime-detail">${detail} · ${formatBytes(mod.size)}</p>
+      </div>
+      <div class="runtime-actions">
+        ${order}
+        <button type="button" class="btn sm ghost" data-mod-remove="${name}" ${lock}>Remove</button>
+        <label class="switch">
+          <input type="checkbox" data-mod-toggle="${name}" aria-label="Enable ${name}" ${mod.enabled ? 'checked' : ''} ${lock}>
+          <span class="switch-track"></span>
+        </label>
+      </div>
+    </article>`
+}
+
+function renderModsCallout(title: string, text: string, actions = ''): string {
+  return `
+    <div class="callout" role="note">
+      <div class="callout-body">
+        <span class="callout-icon">${icons.info}</span>
+        <p class="callout-text"><strong>${title}</strong> ${text}</p>
+      </div>
+      ${actions ? `<div class="callout-actions">${actions}</div>` : ''}
+    </div>`
+}
+
+function renderMods(): string {
+  const list = modList
+  const locked = modsBusy || !list || !!list.gameFolder
+  const enabledCount = list ? list.mods.filter(mod => mod.enabled).length : 0
+  const off = !!list && (list.allOff || list.envOff)
+
+  let summary = modsError ? 'Mods unavailable' : 'Reading the mods folder…'
+  if (list) {
+    if (off) summary = 'All mods are off'
+    else if (list.mods.length === 0) summary = 'No mods installed'
+    else summary = `${enabledCount} of ${list.mods.length} enabled`
+  }
+
+  let rows = `<div class="empty-state">${esc(modsError ?? 'Reading the mods folder…')}</div>`
+  if (list) {
+    rows = list.mods.length
+      ? list.mods.map(mod => renderModRow(mod, enabledCount, locked)).join('')
+      : '<div class="empty-state">No mods yet. Use “Add mod…” to copy a .dll or .asi file into the mods folder.</div>'
+  }
+
+  return `
+    <div class="runtimes-stack">
+      <section class="runtimes-header-bar">
+        <div class="runtimes-summary">
+          <div class="runtimes-summary-top">
+            <span class="card-title">Mods</span>
+            <span class="readiness-pill"><span class="dot ${list && !off ? 'ok' : 'warn'}"></span><span>${summary}</span></span>
+          </div>
+          ${list ? `<div class="runtimes-dir"><span class="runtimes-dir-text" title="${esc(list.dir)}">${esc(list.dir)}</span></div>` : ''}
+        </div>
+        <div class="runtimes-top-actions">
+          <button type="button" class="btn sm primary" data-action="mods-add" ${locked ? 'disabled' : ''}>${icons.upload}<span>Add mod…</span></button>
+          <button type="button" class="btn sm" data-action="mods-folder" ${list ? '' : 'disabled'}>${icons.folder}<span>Open folder</span></button>
+          <button type="button" class="btn sm" data-action="mods-refresh">${icons.refresh}<span>Refresh</span></button>
+          <button type="button" class="btn sm" data-action="${list?.allOff ? 'mods-all-on' : 'mods-all-off'}" ${locked ? 'disabled' : ''}>${list?.allOff ? 'Turn mods back on' : 'Turn all mods off'}</button>
+        </div>
+      </section>
+      ${renderModsCallout(
+        'Mods are native code with full access to your PC.',
+        'Only install mods from sources you trust. Changes apply the next time the game starts.',
+      )}
+      ${list?.envOff ? renderModsCallout('LARP_NO_MODS=1 is set.', 'No mod loads until you remove that environment variable and restart the launcher.') : ''}
+      ${list?.gameFolder ? renderModsCallout('Read only.', 'tequila.exe is inside the game folder, where Tequila never writes. Move tequila.exe out of it to manage mods here.') : ''}
+      ${modReplace ? renderModsCallout(
+        `${esc(baseName(modReplace))} is already installed.`,
+        'Replace it? The old copy is moved to mods\\removed.',
+        `<button type="button" class="btn sm primary" data-action="mods-replace" ${locked ? 'disabled' : ''}>Replace</button>
+         <button type="button" class="btn sm ghost" data-action="mods-replace-cancel">Cancel</button>`,
+      ) : ''}
+      <section class="card" aria-label="Installed mods">${rows}</section>
+    </div>`
+}
+
+async function refreshMods(): Promise<void> {
+  const request = ++modsRequest
+  try {
+    const next = await invoke<ModList>('list_mods', { config })
+    if (request !== modsRequest) return
+    modList = next
+    modsError = undefined
+  } catch (error) {
+    if (request !== modsRequest) return
+    modList = undefined
+    modsError = String(error)
+  }
+  if (tab === 'Mods') renderPane()
+}
+
+/** Runs one command that changes the mods folder and shows the list it returns. */
+async function changeMods(command: string, args: Record<string, unknown>): Promise<boolean> {
+  if (modsBusy) return false
+  modsBusy = true
+  const request = ++modsRequest
+  let changed = false
+  try {
+    const next = await invoke<ModList>(command, { config, ...args })
+    changed = true
+    if (request === modsRequest) {
+      modList = next
+      modsError = undefined
+    }
+  } catch (error) {
+    setNotice(error, true)
+  }
+  modsBusy = false
+  // After a failure, read the folder again so the switches show what is on disk.
+  if (!changed) await refreshMods()
+  if (tab === 'Mods') renderPane()
+  return changed
+}
+
+async function addMod(source: string, overwrite: boolean): Promise<void> {
+  modReplace = undefined
+  if (await changeMods('add_mod', { source, overwrite })) {
+    setNotice(`Added ${baseName(source)}. It loads the next time the game starts.`)
+  }
+}
+
+async function pickMod(): Promise<void> {
+  const chosen = await open({
+    title: 'Add a mod (only from a source you trust)',
+    directory: false,
+    multiple: false,
+    filters: [{ name: 'Mods', extensions: ['dll', 'asi'] }],
+  })
+  if (typeof chosen !== 'string') return
+  const name = baseName(chosen).toLowerCase()
+  if (modList?.mods.some(mod => mod.name.toLowerCase() === name)) {
+    modReplace = chosen
+    renderPane()
+    return
+  }
+  await addMod(chosen, false)
+}
+
+/* ============================================================================
  * Main View Renderer
  * ============================================================================ */
 
@@ -2829,6 +3048,9 @@ function renderPane(): void {
     case 'Runtimes':
       pane.innerHTML = renderRuntimes()
       drawRuntimeProgress()
+      break
+    case 'Mods':
+      pane.innerHTML = renderMods()
       break
     case 'Console':
       pane.innerHTML = renderConsole()
@@ -2954,6 +3176,11 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       runtimesChecked = false
       runtimeRequest++
       void refreshRuntimes(tab === 'Runtimes')
+      modList = undefined
+      modsError = undefined
+      modReplace = undefined
+      modsRequest++
+      if (tab === 'Mods') void refreshMods()
     }
     if (tab === 'Settings') drawSettingsTabContent()
     await refreshReady()
@@ -3163,7 +3390,7 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   if (key === 'console') dropNativeOnSeriesS()
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
-  const valStr = typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
 }
@@ -3177,6 +3404,8 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
     else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
   } else if (key === 'subrenderWorkers') {
     value = Number(target.value)
+  } else if (target.value === '') {
+    value = null
   }
   if (
     typeof value === 'number' &&
@@ -3300,6 +3529,39 @@ let setupBusy: string | null = null
 let setupResults: Record<string, string> = {}
 let saveSources: SaveSource[] | null = null
 let savesExtra: string | null = null
+let vodkaPreview: VodkaProfilePreview | null = null
+let vodkaCustomDir: string | null = null
+let vodkaOptions: VodkaImportOptions = {
+  saves: true,
+  settings: true,
+  bindings: true,
+  launcherOptions: true,
+}
+let vodkaOptionsInit = false
+let vodkaImporting = false
+let vodkaReport: VodkaImportReport | null = null
+let vodkaError: string | null = null
+
+async function refreshVodkaPreview(): Promise<void> {
+  try {
+    const preview = await invoke<VodkaProfilePreview>('inspect_vodka_profile', {
+      dataDir: config.paths.dataDir,
+      customDir: vodkaCustomDir,
+    })
+    vodkaPreview = preview
+    if (!vodkaOptionsInit || vodkaCustomDir !== null) {
+      vodkaOptions = {
+        saves: preview.saveFiles > 0,
+        settings: preview.hasSettingsIni,
+        bindings: preview.hasBindingsIni,
+        launcherOptions: preview.hasLauncherConfig,
+      }
+      vodkaOptionsInit = true
+    }
+  } catch (error) {
+    vodkaError = String(error)
+  }
+}
 
 /** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by VRAM. */
 function recommendedPreset(): { console: string; texture: string } | null {
@@ -3324,6 +3586,7 @@ async function refreshSetup(): Promise<void> {
       config.paths.dataDir
         ? invoke<SaveSource[]>('find_saves', { dataDir: config.paths.dataDir, extra: savesExtra })
         : Promise.resolve([] as SaveSource[]),
+      refreshVodkaPreview(),
     ])
     setupChecks = checks
     saveSources = saves
@@ -3459,6 +3722,134 @@ function renderSaves(): string {
     <section class="card" aria-label="LarpCity saves">${rows}</section>`
 }
 
+function renderVodkaMigration(): string {
+  const p = vodkaPreview
+  const hasAny = Boolean(p?.found)
+  const savesAvail = Boolean(p && p.saveFiles > 0)
+  const settingsAvail = Boolean(p?.hasSettingsIni)
+  const bindingsAvail = Boolean(p?.hasBindingsIni)
+  const configAvail = Boolean(p?.hasLauncherConfig)
+
+  const canImport =
+    hasAny &&
+    !vodkaImporting &&
+    !setupBusy &&
+    ((vodkaOptions.saves && savesAvail) ||
+      (vodkaOptions.settings && settingsAvail) ||
+      (vodkaOptions.bindings && bindingsAvail) ||
+      (vodkaOptions.launcherOptions && configAvail))
+
+  const savesMeta = !p
+    ? 'Scanning…'
+    : savesAvail
+      ? `${p.saveSlots > 0 ? `${p.saveSlots} story slot${p.saveSlots === 1 ? '' : 's'} · ` : ''}${p.saveFiles} file${p.saveFiles === 1 ? '' : 's'} (${formatBytes(p.saveBytes)})`
+      : 'No save files detected'
+  const settingsMeta = !p
+    ? 'Scanning…'
+    : settingsAvail
+      ? 'settings.ini detected (graphics & engine overrides)'
+      : 'No settings.ini detected'
+  const bindingsMeta = !p
+    ? 'Scanning…'
+    : bindingsAvail
+      ? `bindings.ini detected`
+      : 'No custom bindings.ini detected'
+  const launchMeta = !p
+    ? 'Scanning…'
+    : configAvail
+      ? `${p.detectedOptionsSummary || 'launcher-config.json detected'} · keeps tequila.exe & Vice Album theme`
+      : 'No launcher-config.json detected'
+
+  const statusPill = !p
+    ? `<span class="readiness-pill"><span class="dot hollow"></span><span>Scanning…</span></span>`
+    : p.sameAsCurrent
+      ? `<span class="readiness-pill"><span class="dot warn"></span><span>Same as TEQUILA profile</span></span>`
+      : p.found
+        ? `<span class="readiness-pill"><span class="dot ok"></span><span>${p.autoDetected ? 'VODKA detected' : 'Folder ready'}</span></span>`
+        : `<span class="readiness-pill"><span class="dot hollow"></span><span>Not found automatically</span></span>`
+
+  const sourceLine = p?.sourceDir
+    ? esc(p.sourceDir)
+    : 'Pick your %APPDATA%\\app.skuza.vodka folder to import.'
+
+  const bodyHtml = !p
+    ? `<div class="empty-state">Looking for an existing VODKA profile…</div>`
+    : p.sameAsCurrent
+      ? `<div class="empty-state">The selected folder is already TEQUILA's own profile folder. Pick your VODKA folder instead (typically <code>%APPDATA%\\app.skuza.vodka</code>).</div>`
+      : !p.found
+        ? `<div class="empty-state">No VODKA profile found at <code>${esc(p.sourceDir || '%APPDATA%\\app.skuza.vodka')}</code>. Use <strong>Pick VODKA folder</strong> to select it manually.</div>`
+        : `
+          <div class="vodka-opt-grid">
+            <label class="vodka-opt-tile${savesAvail ? '' : ' is-disabled'}${vodkaOptions.saves && savesAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vodka-opt="saves"${vodkaOptions.saves && savesAvail ? ' checked' : ''}${savesAvail && !vodkaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Game Saves</span>
+                <span class="vodka-opt-meta">${esc(savesMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${settingsAvail ? '' : ' is-disabled'}${vodkaOptions.settings && settingsAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vodka-opt="settings"${vodkaOptions.settings && settingsAvail ? ' checked' : ''}${settingsAvail && !vodkaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Graphics &amp; Game Settings</span>
+                <span class="vodka-opt-meta">${esc(settingsMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${bindingsAvail ? '' : ' is-disabled'}${vodkaOptions.bindings && bindingsAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vodka-opt="bindings"${vodkaOptions.bindings && bindingsAvail ? ' checked' : ''}${bindingsAvail && !vodkaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Controls / Keybinds</span>
+                <span class="vodka-opt-meta">${esc(bindingsMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${configAvail ? '' : ' is-disabled'}${vodkaOptions.launcherOptions && configAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vodka-opt="launcherOptions"${vodkaOptions.launcherOptions && configAvail ? ' checked' : ''}${configAvail && !vodkaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Game Paths &amp; Launch Options</span>
+                <span class="vodka-opt-meta">${esc(launchMeta)}</span>
+              </span>
+            </label>
+          </div>
+          <div class="vodka-migrate-footer">
+            <div class="vodka-safety-pill">
+              <span class="dot ok"></span>
+              <span>Copy-only · VODKA files are never modified · Automatic backup created before writing</span>
+            </div>
+            <button type="button" class="btn primary" data-action="vodka-import"${canImport ? '' : ' disabled'}>
+              ${vodkaImporting ? icons.refresh : icons.download}
+              <span>${vodkaImporting ? 'Importing…' : 'Import Selected from VODKA'}</span>
+            </button>
+          </div>`
+
+  const feedbackHtml = vodkaError
+    ? `<div class="vodka-report-banner is-error"><strong>Import failed:</strong> ${esc(vodkaError)}</div>`
+    : vodkaReport
+      ? `<div class="vodka-report-banner is-ok">
+          <strong>Imported ${vodkaReport.filesCopied} file${vodkaReport.filesCopied === 1 ? '' : 's'} from VODKA</strong>
+          <span>${esc(vodkaReport.importedSections.join(' · '))}</span>
+          <small>TEQUILA backup saved to: <code>${esc(vodkaReport.backupPath)}</code></small>
+        </div>`
+      : ''
+
+  return `
+    <section class="runtimes-header-bar" id="vodka-migrate-section">
+      <div class="runtimes-summary">
+        <div class="runtimes-summary-top">
+          <span class="card-title">Migrate from VODKA</span>
+          ${statusPill}
+        </div>
+        <div class="runtimes-dir"><span class="runtimes-dir-text">${sourceLine}</span></div>
+      </div>
+      <div class="runtimes-top-actions">
+        <button type="button" class="btn sm" data-action="vodka-rescan"${vodkaImporting ? ' disabled' : ''}>${icons.refresh}<span>Rescan</span></button>
+        <button type="button" class="btn sm" data-action="vodka-browse"${vodkaImporting ? ' disabled' : ''}>${icons.folder}<span>Pick VODKA folder</span></button>
+      </div>
+    </section>
+    <section class="card vodka-migrate-card" aria-label="Migrate from VODKA">
+      ${bodyHtml}
+      ${feedbackHtml}
+    </section>`
+}
+
 function renderSetup(): string {
   const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn')
   const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
@@ -3487,6 +3878,7 @@ function renderSetup(): string {
         </div>
       </section>
       <section class="card" aria-label="PC checks">${list}</section>
+      ${renderVodkaMigration()}
       ${renderSaves()}
     </div>`
 }
@@ -3501,6 +3893,10 @@ function selectTab(next: Tab, focus = false): void {
     if (tab === 'Settings' || tab === 'Play') void refreshSettings()
     if (tab === 'Runtimes' && !runtimeBusy) void refreshRuntimes()
     if (tab === 'Setup') void refreshSetup()
+    if (tab === 'Mods') {
+      modReplace = undefined
+      void refreshMods()
+    }
   }
   if (focus) el('tab-' + next)?.focus()
 }
@@ -3513,6 +3909,28 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
   switch (name) {
     case 'dismiss-notice':
       setNotice()
+      break
+    case 'mods-add':
+      await pickMod()
+      break
+    case 'mods-replace':
+      if (modReplace) await addMod(modReplace, true)
+      break
+    case 'mods-replace-cancel':
+      modReplace = undefined
+      renderPane()
+      break
+    case 'mods-folder':
+      await invoke('open_mods_folder', { config })
+      break
+    case 'mods-refresh':
+      await refreshMods()
+      break
+    case 'mods-all-off':
+      await changeMods('set_mods_off', { off: true })
+      break
+    case 'mods-all-on':
+      await changeMods('set_mods_off', { off: false })
       break
     case 'notice-open-setup':
       selectTab('Setup')
@@ -3697,6 +4115,57 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
           setupBusy = null
           renderPane()
         }
+      }
+      break
+    }
+    case 'open-vodka-migrate':
+      selectTab('Setup')
+      window.setTimeout(() => {
+        el('vodka-migrate-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }, 60)
+      break
+    case 'vodka-rescan':
+      vodkaError = null
+      vodkaReport = null
+      await refreshVodkaPreview()
+      if (tab === 'Setup') renderPane()
+      break
+    case 'vodka-browse': {
+      const chosen = await open({ title: 'Select your VODKA profile folder (e.g. app.skuza.vodka)', directory: true, multiple: false })
+      if (typeof chosen === 'string') {
+        vodkaCustomDir = chosen
+        vodkaError = null
+        vodkaReport = null
+        await refreshVodkaPreview()
+        if (tab === 'Setup') renderPane()
+      }
+      break
+    }
+    case 'vodka-import': {
+      if (!vodkaPreview?.found || vodkaImporting) break
+      vodkaImporting = true
+      vodkaError = null
+      vodkaReport = null
+      renderPane()
+      try {
+        const report = await invoke<VodkaImportReport>('import_from_vodka', {
+          config,
+          sourceDir: vodkaPreview.sourceDir,
+          options: vodkaOptions,
+        })
+        config = report.config
+        vodkaReport = report
+        await Promise.all([refreshSettings(), refreshBindings(), refreshReady()])
+        updateChrome()
+        setNotice(
+          `Imported from VODKA (${report.filesCopied} file${report.filesCopied === 1 ? '' : 's'}). Backup saved in ${report.backupPath}.`,
+        )
+      } catch (error) {
+        vodkaError = String(error)
+        setNotice(error, true)
+      } finally {
+        vodkaImporting = false
+        if (tab === 'Setup') renderPane()
       }
       break
     }
@@ -3912,6 +4381,14 @@ function wireEvents(): void {
         if (canvas) canvas.scrollTop = 0
       } else if (button.dataset.action) {
         await runAction(button.dataset.action, button)
+      } else if (button.dataset.modMove) {
+        const position = Number(button.dataset.modPosition)
+        await changeMods('move_mod', { name: button.dataset.modMove, position })
+      } else if (button.dataset.modRemove) {
+        const name = button.dataset.modRemove
+        if (await changeMods('remove_mod', { name })) {
+          setNotice(`Removed ${name}. The file was moved to mods\\removed.`)
+        }
       } else if (button.dataset.pick) {
         await pickPath(button.dataset.pick as keyof Paths | 'mfgUnlocker')
       } else if (button.dataset.clearPath) {
@@ -3967,11 +4444,18 @@ function wireEvents(): void {
     const target = event.target as HTMLInputElement | HTMLSelectElement
     if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
+    } else if (target.dataset.modToggle) {
+      const enabled = (target as HTMLInputElement).checked
+      void changeMods('set_mod_enabled', { name: target.dataset.modToggle, enabled })
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
+    } else if (target.dataset.vodkaOpt) {
+      const key = target.dataset.vodkaOpt as keyof VodkaImportOptions
+      vodkaOptions = { ...vodkaOptions, [key]: (target as HTMLInputElement).checked }
+      if (tab === 'Setup') renderPane()
     } else if (target.dataset.kbBool && bindingsState) {
       const key = target.dataset.kbBool as
         | 'nativeAim'
@@ -4324,7 +4808,7 @@ function mountShell(): void {
             ${icons.kofi}<span>Buy me a coffee</span>
           </button>
           <button type="button" class="top-ver-btn" id="rail-update-btn" data-action="check-update" title="Check for TEQUILA updates">
-            <span class="rail-update-ver">v0.2.0</span>
+            <span class="rail-update-ver">v0.3.0-pre</span>
           </button>
           <div class="win-controls" aria-label="Window controls">
             <button type="button" class="win-btn" data-action="win-min" title="Minimize" aria-label="Minimize window">${icons.winMin}</button>

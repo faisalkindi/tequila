@@ -4,12 +4,15 @@
 //! loader; its MFG Unlocker, `winmm.dll` and host-name parts are not part of
 //! this port). `LARP_NO_MODS=1` turns it off.
 //!
+//! The folder is managed with `larp-modman` (`tequila-mods`, the launcher):
+//! `load-order.txt` in a mods folder sets the order, the mods in `disabled\`
+//! are reported and never loaded, and `all-off.txt` turns mods off.
+//!
 //! `LARP_ULTRAWIDE=1` (the launcher's Ultrawide toggle) starts the built-in
 //! VI-Ultrawide by outcome (github.com/outcome/VI-Ultrawide, crate
-//! `larp-ultrawide`), its options in `ultrawide\uw-options.ini`. A 16:10
-//! Resolution (`LARP_RESOLUTION=2560x1600`, ...), which the title's own
-//! mode list lacks, starts its resolution, aspect and UI patches alone, at
-//! that size.
+//! `larp-ultrawide`), its options in `ultrawide\uw-options.ini`. Choosing 3440x1440
+//! or a 16:10 preset through `LARP_RESOLUTION` starts only the resolution,
+//! aspect and UI patches at the requested size.
 //!
 //! The `.asi` files beside a plugin host ([`ASI_HOSTS`], ViceHook) are left
 //! to that host, which loads them itself once it has loaded; if it fails to
@@ -32,6 +35,12 @@ enum ModEvent {
     /// here as well, it would run twice, or fail with error 126 when it sorts
     /// before the host DLL it imports.
     LeftToHost { asi: PathBuf, host: PathBuf },
+    /// In `disabled\`: not loaded.
+    Disabled(PathBuf),
+    /// Mods are off: this marker file exists.
+    Off(PathBuf),
+    /// The counts, after all of the above; none when there were no mods.
+    Summary { loaded: usize, failed: usize, disabled: usize },
 }
 
 #[cfg(windows)]
@@ -66,13 +75,13 @@ fn file_stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Loads the mods of `folders` (each one's `.dll` and `.asi` files, the
-/// folders in search order) with `load`, by file name within a folder, a file
-/// name already seen in an earlier folder skipped, and tells `event` what
+/// Loads the mods of `folders` (each one's load order and its `.dll` and
+/// `.asi` files, the folders in search order) with `load`, within a folder in
+/// load order and then by file name, a file name already seen in an earlier folder skipped, and tells `event` what
 /// happened to each. In a folder with a plugin host, the `.asi` files wait
 /// for the host's result: left to the host once it has loaded, else loaded
 /// after it, as without a host.
-fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
+fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, mut load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
     let mut seen: HashSet<String> = HashSet::new();
     let mut load_one = |path: PathBuf, event: &mut dyn FnMut(ModEvent)| -> bool {
@@ -87,8 +96,8 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
             }
         }
     };
-    for mut files in folders {
-        files.sort();
+    for (order, mut files) in folders {
+        larp_modman::apply_order(&order, &mut files);
         let host = files
             .iter()
             .find(|p| lower(p).is_some_and(|n| ASI_HOSTS.contains(&n.as_str()) && !seen.contains(&n)))
@@ -119,6 +128,49 @@ fn load_folders(folders: Vec<Vec<PathBuf>>, mut load: impl FnMut(&Path) -> Resul
     }
 }
 
+/// Loads the mods of the mods folders `dirs` ([`load_folders`]), then reports
+/// the disabled ones and the counts. An `all-off.txt` in any of the folders
+/// turns all of them off. Folders that are missing or empty report nothing.
+fn load_from(dirs: &[PathBuf], load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
+    if let Some(dir) = dirs.iter().find(|dir| larp_modman::is_all_off(dir)) {
+        event(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
+        return;
+    }
+    let files_in = |dir: &Path| larp_modman::mod_files(dir).unwrap_or_default();
+    let folders = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
+    let (mut loaded, mut failed, mut left, mut disabled) = (0, 0, 0, 0);
+    load_folders(folders, load, |e| {
+        match e {
+            ModEvent::Loaded(_) => loaded += 1,
+            ModEvent::Failed(..) => failed += 1,
+            ModEvent::LeftToHost { .. } => left += 1,
+            _ => {}
+        }
+        event(e);
+    });
+    for dir in dirs {
+        let mut files = files_in(&dir.join(larp_modman::DISABLED_DIR));
+        files.sort();
+        for path in files {
+            disabled += 1;
+            event(ModEvent::Disabled(path));
+        }
+    }
+    if loaded + failed + left + disabled > 0 {
+        event(ModEvent::Summary { loaded, failed, disabled });
+    }
+}
+
+/// What the usual `LoadLibraryW` errors mean for a mod.
+fn error_meaning(code: u32) -> Option<&'static str> {
+    match code {
+        126 => Some("a DLL it depends on was not found"),
+        127 => Some("a function it needs is missing from a DLL it depends on"),
+        193 => Some("not a valid 64-bit Windows DLL"),
+        _ => None,
+    }
+}
+
 /// The folders mods are read from, in order: `LARP_MODS_DIR` when set, then
 /// `mods` beside the executable.
 fn mod_dirs() -> Vec<PathBuf> {
@@ -134,10 +186,25 @@ fn mod_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Pending resolution patches. The title can still report a listed size
+/// when the mod renders to a different output and UI target.
+#[derive(Clone, Copy)]
+pub struct UltrawideTarget {
+    pub output: (u32, u32),
+    pub ui: (u32, u32),
+    pub hosted: bool,
+}
+
+static ULTRAWIDE_TARGET: std::sync::OnceLock<UltrawideTarget> = std::sync::OnceLock::new();
+
+pub fn ultrawide_target() -> Option<UltrawideTarget> {
+    ULTRAWIDE_TARGET.get().copied()
+}
+
 /// Starts the built-in VI-Ultrawide ([`larp_ultrawide`]) when
 /// `LARP_ULTRAWIDE=1`, its options in `ultrawide\uw-options.ini` beside the
 /// executable; or, for a Resolution the title does not list
-/// ([`unlisted_resolution`], 16:10), only its resolution, aspect and UI
+/// ([`unlisted_resolution`], 3440x1440 or 16:10), only its resolution, aspect and UI
 /// patches at that size, whatever the toggle says: the ini is not used
 /// then, and the back-buffer block, heaps and page pool stay this layer's
 /// (`hooks` capacities and `backbuffer_budget`, sized from that output).
@@ -152,19 +219,21 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
         return;
     };
     let started = larp_ultrawide::start_at(dir, game_dir.map(Path::to_path_buf), custom);
-    if started.patching && started.res.is_some() {
-        // Asked at the title's first settings apply: whether the patches went
-        // in, which the output size and the back-buffer budget follow.
+    if started.patching
+        && let Some(output) = started.res
+    {
+        let _ = ULTRAWIDE_TARGET.set(UltrawideTarget {
+            output,
+            ui: started.ui.unwrap_or(output),
+            hosted: started.hosted,
+        });
         larp_hle::settings::any_size_patches(larp_ultrawide::settle);
     }
     let res = started.res.map_or("the title's own".to_string(), |(w, h)| format!("{w}x{h}"));
-    tracing::info!(res = %res, patching = started.patching, toggled, hosted = custom.is_some(), "ultrawide on");
+    tracing::info!(res = %res, patching = started.patching, toggled, hosted = started.hosted, "ultrawide on");
     match custom {
-        Some(_) if toggled => eprintln!(
-            "Resolution {res} is not one the title lists: its any-resolution patches (VI-Ultrawide by outcome) are on at that size; uw-options.ini is not used with a 16:10 Resolution."
-        ),
         Some(_) => eprintln!(
-            "Resolution {res} is not one the title lists: its any-resolution patches (VI-Ultrawide by outcome) are on at that size."
+            "Resolution {res} requests the built-in VI-Ultrawide patches by outcome. This preset ignores uw-options.ini."
         ),
         None => eprintln!(
             "Ultrawide on (VI-Ultrawide by outcome): {res} resolution; options in {}.",
@@ -174,7 +243,7 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
 }
 
 /// The Resolution option's size (`LARP_RESOLUTION`) when the title's own
-/// mode list does not have it (the 16:10 sizes): those need
+/// mode list lacks it (3440x1440 or a 16:10 preset). These sizes need
 /// [`larp_ultrawide`]'s any-resolution patches, which this then starts
 /// with that size whatever the Ultrawide toggle says.
 fn unlisted_resolution() -> Option<(u32, u32)> {
@@ -183,25 +252,19 @@ fn unlisted_resolution() -> Option<(u32, u32)> {
     (!larp_game::settings::title_lists(w, h)).then_some((w, h))
 }
 
-/// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
+/// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_from`]), unless
 /// `LARP_NO_MODS=1`.
 pub fn load_mods() {
-    if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+    if larp_modman::env_off() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
-    let folders: Vec<Vec<PathBuf>> = mod_dirs()
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
-                .collect()
-        })
-        .collect();
-    load_folders(folders, load_library, |event| match event {
+    load_from(&mod_dirs(), load_library, report);
+}
+
+/// Logs one mod event and prints its line.
+fn report(event: ModEvent) {
+    match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
@@ -209,8 +272,9 @@ pub fn load_mods() {
         }
         ModEvent::Failed(dll, code) => {
             let name = file_stem(&dll);
+            let meaning = error_meaning(code).map(|m| format!(": {m}")).unwrap_or_default();
             tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
-            eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+            eprintln!("Mod {name} did not load (Windows error {code}{meaning}): running without it.");
         }
         ModEvent::LeftToHost { asi, host } => {
             let name = file_stem(&asi);
@@ -218,16 +282,29 @@ pub fn load_mods() {
             tracing::info!(mod_name = %name, path = %asi.display(), host = %host.display(), "mod left to its plugin host");
             eprintln!("Mod {name}: left to {host_file}, which loads the .asi files beside it.");
         }
-    });
+        ModEvent::Disabled(dll) => {
+            let name = file_stem(&dll);
+            tracing::info!(mod_name = %name, path = %dll.display(), "mod skipped (disabled)");
+            eprintln!("Mod {name}: skipped (disabled).");
+        }
+        ModEvent::Off(marker) => {
+            tracing::info!(marker = %marker.display(), "mods: off");
+            eprintln!("mods: off ({} exists)", marker.display());
+        }
+        ModEvent::Summary { loaded, failed, disabled } => {
+            tracing::info!(loaded, failed, disabled, "mods summary");
+            eprintln!("mods: {loaded} loaded, {failed} failed, {disabled} disabled");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ModEvent, load_folders};
-    use std::path::PathBuf;
+    use super::{ModEvent, error_meaning, load_folders, load_from};
+    use std::path::{Path, PathBuf};
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
-        let folders = folders.into_iter().map(|f| f.into_iter().map(PathBuf::from).collect()).collect();
+        let folders = folders.into_iter().map(|f| (Vec::new(), f.into_iter().map(PathBuf::from).collect())).collect();
         let mut events = Vec::new();
         load_folders(
             folders,
@@ -265,5 +342,85 @@ mod tests {
             events,
             vec![ModEvent::Failed("m/ViceHook.dll".into(), 126), ModEvent::Loaded("m/x.asi".into())]
         );
+    }
+
+    /// A temporary folder, removed when dropped.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(test: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("larp-mods-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+
+        fn write(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn from(dirs: &[&Path], fail: &[&str]) -> Vec<ModEvent> {
+        let dirs: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
+        let mut events = Vec::new();
+        load_from(&dirs, |p| if fail.iter().any(|f| p.ends_with(f)) { Err(193) } else { Ok(()) }, |e| events.push(e));
+        events
+    }
+
+    #[test]
+    fn a_missing_or_empty_mods_folder_reports_nothing() {
+        let temp = Temp::new("empty");
+        assert_eq!(from(&[&temp.0.join("mods")], &[]), vec![]);
+        temp.write("mods/readme.txt", "");
+        temp.write("mods/load-order.txt", "gone.dll\n");
+        std::fs::create_dir_all(temp.0.join("mods/disabled")).unwrap();
+        assert_eq!(from(&[&temp.0.join("mods")], &[]), vec![]);
+    }
+
+    #[test]
+    fn follows_the_load_order_skips_disabled_and_counts() {
+        let temp = Temp::new("order");
+        let a = temp.write("mods/a.dll", "");
+        let b = temp.write("mods/b.asi", "");
+        let c = temp.write("mods/c.dll", "");
+        let off = temp.write("mods/disabled/d.dll", "");
+        temp.write("mods/removed/e.dll", "");
+        temp.write("mods/load-order.txt", "# first\r\n\r\nC.DLL\r\nunknown.dll\r\nd.dll\r\nc.dll\r\n");
+        assert_eq!(
+            from(&[&temp.0.join("mods")], &["a.dll"]),
+            vec![
+                ModEvent::Loaded(c),
+                ModEvent::Failed(a, 193),
+                ModEvent::Loaded(b),
+                ModEvent::Disabled(off),
+                ModEvent::Summary { loaded: 2, failed: 1, disabled: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_off_marker_of_any_folder_turns_every_folder_off() {
+        let temp = Temp::new("off");
+        temp.write("one/a.dll", "");
+        temp.write("two/b.dll", "");
+        let marker = temp.write("two/all-off.txt", "");
+        assert_eq!(from(&[&temp.0.join("one"), &temp.0.join("two")], &[]), vec![ModEvent::Off(marker)]);
+    }
+
+    #[test]
+    fn names_the_usual_load_errors() {
+        for code in [126, 127, 193] {
+            assert!(error_meaning(code).is_some());
+        }
+        assert_eq!(error_meaning(5), None);
     }
 }
