@@ -46,6 +46,9 @@ pub struct LaunchOptions {
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
     pub kept_mips_mb: Option<u64>,
+    pub texture_policy: Option<String>,
+    pub quad_prewarm: bool,
+    pub rain_barriers: Option<String>,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
@@ -53,6 +56,10 @@ pub struct LaunchOptions {
     pub rt: String,
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
+    /// Set once the worker count was checked against async compute (0.3.0).
+    /// Missing in older files: those are checked once by [`review_workers`].
+    #[serde(default)]
+    pub workers_reviewed: bool,
     pub lazy_pipelines: bool,
     pub perf_overlay: bool,
     pub ultrawide: bool,
@@ -78,13 +85,17 @@ impl Default for LaunchOptions {
             stream_budget: None,
             card_budget: None,
             kept_mips_mb: None,
+            texture_policy: None,
+            quad_prewarm: false,
+            rain_barriers: None,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
-            subrender_workers: 8,
+            subrender_workers: 0, // Auto. Keep explicit 5..=8 choices in existing profiles.
+            workers_reviewed: true,
             lazy_pipelines: false,
             perf_overlay: false,
             ultrawide: false,
@@ -201,9 +212,22 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
-                let clamped = config.launch.subrender_workers.clamp(5, 8);
+                let clamped = match config.launch.subrender_workers {
+                    0 => 0,
+                    n => n.clamp(5, 8),
+                };
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
+                    dirty = true;
+                }
+                if !config.launch.workers_reviewed {
+                    if review_workers(&mut config.launch) {
+                        eprintln!(
+                            "launcher: subrender workers moved from an inherited explicit count to Auto: \
+                             more than 5 workers turn the game's async compute off (1 + 2n > 12 context slots); \
+                             Auto still runs 8 when async_compute_enabled is off in settings.ini"
+                        );
+                    }
                     dirty = true;
                 }
                 if config.launch.rt != "hardware" {
@@ -272,9 +296,11 @@ impl Config {
             options.mip_bias.is_none_or(f32::is_finite),
             "Mip bias must be a finite number"
         );
+        ensure!(options.texture_policy.as_deref().is_none_or(|v| matches!(v, "vram" | "full")), "Choose a supported texture policy");
+        ensure!(options.rain_barriers.as_deref().is_none_or(|v| v == "off"), "Choose a supported rain barrier mode");
         ensure!(
-            (5..=8).contains(&options.subrender_workers),
-            "Subrender workers must be between 5 and 8"
+            matches!(options.subrender_workers, 0 | 5..=8),
+            "Choose Auto or 5 to 8 subrender workers"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -437,9 +463,62 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     false
 }
 
+/// One-time check of profiles written before 0.3.0. Tequila 0.2.0 saved 8
+/// subrender workers by default, indistinguishable from a choice; with async
+/// compute requested, 1 render + 8x2 contexts exceed the title's 12 and its
+/// async compute queue is switched off without a word. Such a profile goes to
+/// Auto (5 with async compute, 8 when the game's own async compute is off).
+/// Returns whether the count changed. A later explicit choice is kept.
+fn review_workers(launch: &mut LaunchOptions) -> bool {
+    launch.workers_reviewed = true;
+    if launch.subrender_workers > 5 && launch.async_compute {
+        launch.subrender_workers = 0;
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_worker_counts_that_disable_async_compute_move_to_auto_once() {
+        // A 0.2.0 profile: 8 saved by default, async compute on, no review marker.
+        let mut old: Config =
+            serde_json::from_str(r#"{"launch":{"subrenderWorkers":8,"asyncCompute":true}}"#).unwrap();
+        assert!(!old.launch.workers_reviewed);
+        assert!(review_workers(&mut old.launch));
+        assert_eq!((old.launch.subrender_workers, old.launch.workers_reviewed), (0, true));
+        // Coherent combinations are left alone.
+        for (workers, async_compute) in [(5u8, true), (0, true), (8, false), (6, false)] {
+            let mut l: Config = serde_json::from_str(&format!(
+                r#"{{"launch":{{"subrenderWorkers":{workers},"asyncCompute":{async_compute}}}}}"#
+            ))
+            .unwrap();
+            assert!(!review_workers(&mut l.launch));
+            assert_eq!(l.launch.subrender_workers, workers);
+        }
+        // New profiles are reviewed already: a later explicit 8 is the user's choice.
+        let mut new: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        new.launch.workers_reviewed = LaunchOptions::default().workers_reviewed;
+        assert!(new.launch.workers_reviewed);
+        let saved = serde_json::to_string(&new).unwrap();
+        assert!(saved.contains("\"workersReviewed\":true"));
+    }
+
+    #[test]
+    fn automatic_recording_is_only_the_default_for_new_profiles() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        assert_eq!(config.launch.subrender_workers, 0);
+        assert!(config.launch.async_compute);
+        for n in 0..=9 {
+            config.launch.subrender_workers = n;
+            assert_eq!(config.validate().is_ok(), matches!(n, 0 | 5..=8));
+        }
+        let existing: Config = serde_json::from_str(r#"{"launch":{"subrenderWorkers":8}}"#).unwrap();
+        assert_eq!(existing.launch.subrender_workers, 8);
+    }
 
     #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {
@@ -478,18 +557,18 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_larp_exe_to_vodka_exe() {
+    fn migrates_legacy_larp_exe_to_tequila_exe() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("larp.exe");
-        let vodka = dir.path().join("vodka.exe");
+        let tequila = dir.path().join("tequila.exe");
         fs::write(&legacy, b"old").unwrap();
-        fs::write(&vodka, b"new").unwrap();
+        fs::write(&tequila, b"new").unwrap();
         let mut paths = Paths {
             larp_exe: legacy,
             ..Paths::default()
         };
         assert!(migrate_core_exe(&mut paths, None));
-        assert_eq!(paths.larp_exe, vodka);
+        assert_eq!(paths.larp_exe, tequila);
     }
 
     #[test]

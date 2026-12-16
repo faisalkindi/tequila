@@ -1824,6 +1824,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-modman"
+version = "0.1.0"
+
+[[package]]
 name = "libappindicator"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3715,9 +3719,10 @@ dependencies = [
 
 [[package]]
 name = "tequila-launcher"
-version = "0.2.0"
+version = "0.3.0-pre"
 dependencies = [
  "anyhow",
+ "larp-modman",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

@@ -3,6 +3,8 @@
 mod bindings;
 mod config;
 mod hardware;
+mod migrate;
+mod mods;
 mod pcsetup;
 mod process;
 mod runtimes;
@@ -284,6 +286,31 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
 }
 
 #[tauri::command]
+fn inspect_vodka_profile(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    custom_dir: Option<PathBuf>,
+) -> migrate::VodkaProfilePreview {
+    migrate::inspect_vodka_profile(&state.base, &data_dir, custom_dir.as_deref())
+}
+
+#[tauri::command]
+fn import_from_vodka(
+    state: State<'_, Launcher>,
+    config: Config,
+    source_dir: PathBuf,
+    options: migrate::VodkaImportOptions,
+) -> Reply<migrate::VodkaImportReport> {
+    let _settings = state.settings_io.lock().unwrap();
+    reply(migrate::import_from_vodka(
+        &state.base,
+        config,
+        &source_dir,
+        &options,
+    ))
+}
+
+#[tauri::command]
 fn open_link(name: String) -> Reply<()> {
     reply((|| {
         let url = COMMUNITY_LINKS
@@ -330,6 +357,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            updater::recover_installation()?;
             updater::cleanup_old_launcher();
             let user_data = Path::new("F:/UserData");
             let portable = std::env::current_exe()
@@ -385,6 +413,15 @@ fn main() {
             pc_fix,
             find_saves,
             import_saves,
+            inspect_vodka_profile,
+            import_from_vodka,
+            mods::list_mods,
+            mods::set_mod_enabled,
+            mods::add_mod,
+            mods::remove_mod,
+            mods::move_mod,
+            mods::set_mods_off,
+            mods::open_mods_folder,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");

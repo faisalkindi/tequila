@@ -288,6 +288,9 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
+    "LARP_TEXTURE_POLICY",
+    "LARP_QUAD_PREWARM",
+    "LARP_RAIN_BARRIERS",
     "LARP_DSTORAGE_CACHE_GB",
 ];
 
@@ -469,7 +472,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env("LARP_RT", "hardware")
         .env(
             "LARP_SUBRENDER_WORKERS",
-            launch.subrender_workers.to_string(),
+            match launch.subrender_workers {
+                0 => "auto".to_owned(),
+                n => n.to_string(),
+            },
         )
         .env(
             "LARP_LAZY_PIPELINES",
@@ -488,6 +494,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
+    }
+    if launch.async_compute && launch.subrender_workers > 5 {
+        // Never silent: the engine log says it too (`subrender.rs`).
+        eprintln!(
+            "launcher: {} subrender workers turn the game's async compute OFF (1 + {}x2 > 12 context slots) \
+             unless async_compute_enabled is already off in settings.ini; choose Auto or 5 to keep it",
+            launch.subrender_workers, launch.subrender_workers
+        );
     }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
@@ -511,6 +525,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(kept) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", kept.to_string());
+    }
+    if let Some(policy) = &launch.texture_policy {
+        child.env("LARP_TEXTURE_POLICY", policy);
+    }
+    if launch.quad_prewarm {
+        child.env("LARP_QUAD_PREWARM", "1");
+    }
+    if launch.rain_barriers.as_deref() == Some("off") {
+        child.env("LARP_RAIN_BARRIERS", "off");
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
@@ -589,6 +612,8 @@ struct RunReport {
     /// VODKA's own crash report lines (`larp: unhandled exception …` and the
     /// `title said:` lines after it), when the run ended on a fault.
     fault: Vec<String>,
+    /// Only the terminal host D3D12 failure from this process.
+    removal_reason: Option<u32>,
 }
 
 struct Output {
@@ -803,6 +828,7 @@ impl Runner {
         let mut unknown_prepare = false;
         let mut panic: Option<String> = None;
         let mut fault: Vec<String> = Vec::new();
+        let mut removal_reason = None;
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -826,6 +852,9 @@ impl Runner {
             let mut update = None;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
+                if removal_reason.is_none() && lower.contains("dxgi_removal_reason=") {
+                    removal_reason = host_removal_reason(&lower);
+                }
                 if panic.is_none()
                     && let Some(at) = lower.find("panicked at ")
                 {
@@ -884,6 +913,7 @@ impl Runner {
             compatibility_mode: false,
             panic,
             fault,
+            removal_reason,
         })
     }
 }
@@ -916,6 +946,9 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
 }
 
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
+    if let Some(reason) = report.removal_reason {
+        return removal_message(reason, report.exit.code());
+    }
     if let Some(panic) = &report.panic {
         return diagnose_panic(kind, report.exit.code(), panic);
     }
@@ -942,11 +975,33 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
     )
 }
 
+fn host_removal_reason(line: &str) -> Option<u32> {
+    let (_, tail) = line.split_once("; dxgi_removal_reason=0x")?;
+    let digits = tail.split(|c: char| !c.is_ascii_hexdigit()).next()?;
+    if digits.len() != 8 { return None; }
+    u32::from_str_radix(digits, 16).ok().filter(|v| *v >= 0x8000_0000)
+}
+
+fn removal_message(reason: u32, exit: Option<i32>) -> String {
+    let name = match reason {
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        _ => "D3D12 device removed",
+    };
+    let wrapper = exit.map(|v| v as u32).filter(|v| *v != reason)
+        .map(|v| format!(" (process exit 0x{v:08X})")).unwrap_or_default();
+    format!("{name} 0x{reason:08X}{wrapper}. Please keep the latest log from Console → Open Logs Folder. Include the error, GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.")
+}
+
 fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
     };
     let hex = raw as u32;
+    if matches!(hex, 0x887A_0005..=0x887A_0007) {
+        return removal_message(hex, code);
+    }
     let lower = crash_tail.to_ascii_lowercase();
     if lower.contains("os error 1455")
         || lower.contains("paging file is too small")
@@ -971,11 +1026,8 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
             }
         }
-        0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Advanced (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
-        }
         0xC000_0409 => {
-            "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set tequila.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
+            "TEQUILA stopped unexpectedly (0xC0000409). Check Console → Open Logs Folder for the final error before restarting.".into()
         }
         0x8000_0003 => {
             if lower.contains("+0x3e42541") {
@@ -1027,7 +1079,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     }
     message.push_str(". ");
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
-        "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Advanced, use Series S on 8 GB cards, and close browsers and overlays."
+        "A graphics device error appears in the crash log. Keep the full error and driver version from Console → Open Logs Folder."
     } else if lower.contains("d3d12 xdxr error") || lower.contains("887e0003") {
         "D3D12 / Agility SDK initialization failed: open Runtimes -> verify Direct3D 12 Agility SDK, set tequila.exe to High Performance NVIDIA GPU in Windows Graphics Settings, and close overlays (RivaTuner/MSI Afterburner)."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
@@ -1044,6 +1096,24 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_reasons_survive_wrapper_exits_and_stale_crash_text() {
+        for (code, label) in [(0x887a0005u32, "REMOVED"), (0x887a0006, "HUNG"), (0x887a0007, "RESET")] {
+            let direct = diagnose_exit_code(Kind::Play, Some(code as i32), "os error 1455");
+            assert!(direct.contains(label) && direct.contains(&format!("0x{code:08X}")));
+            let line = format!("error: device removed; dxgi_removal_reason=0x{code:08x}; debug layer");
+            assert_eq!(host_removal_reason(&line), Some(code));
+            let wrapped = removal_message(code, Some(101));
+            assert!(wrapped.contains(label) && wrapped.contains("process exit 0x00000065"));
+        }
+        for line in ["0x887a0006", "; dxgi_removal_reason=0x887a0",
+                     "; dxgi_removal_reason=0x887a00055", "; dxgi_removal_reason=0x00000000"] {
+            assert_eq!(host_removal_reason(line), None);
+        }
+        let fail_fast = diagnose_exit_code(Kind::Play, Some(0xc0000409u32 as i32), "");
+        assert!(!fail_fast.contains("VRAM"));
+    }
 
     #[test]
     fn cpp_exceptions_show_what_was_thrown() {
@@ -1070,7 +1140,7 @@ mod tests {
             Some(101),
             "panicked at crates\\larp-shader\\src\\emit\\bitcode\\opt.rs:4211:27:",
         );
-        assert!(text.contains("internal VODKA error (0x00000065)"));
+        assert!(text.contains("internal TEQUILA error (0x00000065)"));
         assert!(text.contains("opt.rs:4211"));
         assert!(!text.contains("VRAM"));
     }
@@ -1084,6 +1154,35 @@ mod tests {
         );
         assert_eq!(progress("PROGRESS 0/0"), None);
         assert_eq!(progress("containers   10 (1 duplicates skipped)"), None);
+    }
+
+    #[test]
+    fn worker_preferences_reach_the_engine() {
+        use std::ffi::OsStr;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: root.to_owned(),
+                larp_exe: root.join("tequila.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (count, expected) in [(0, "auto"), (5, "5"), (8, "8")] {
+            for enabled in [true, false] {
+                config.launch.subrender_workers = count;
+                config.launch.async_compute = enabled;
+                let child = prepare_command(&config, root, Kind::Play).unwrap();
+                let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
+                assert_eq!(vars[OsStr::new("LARP_SUBRENDER_WORKERS")], Some(OsStr::new(expected)));
+                assert_eq!(vars.get(OsStr::new("LARP_ASYNC_COMPUTE")).copied().flatten(),
+                    (!enabled).then(|| OsStr::new("0")));
+            }
+        }
     }
 
     #[test]
@@ -1239,6 +1338,9 @@ mod tests {
         launch.ds_trigger_strength = "weak".into();
         launch.ds_lightbar = "off".into();
         launch.mip_bias = Some(-0.5);
+        launch.texture_policy = Some("full".into());
+        launch.quad_prewarm = true;
+        launch.rain_barriers = Some("off".into());
         launch.dstorage_cache_gb = Some(4);
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
@@ -1247,11 +1349,22 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
+        }
+    }
+
+    #[test]
+    fn new_engine_options_are_unset_by_default_and_set_when_chosen() {
+        let defaults = Config::default().launch;
+        assert_eq!(defaults.texture_policy, None);
+        assert!(!defaults.quad_prewarm);
+        assert_eq!(defaults.rain_barriers, None);
+        for key in ["LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS"] {
+            assert!(is_managed_larp_env(key));
         }
     }
 
